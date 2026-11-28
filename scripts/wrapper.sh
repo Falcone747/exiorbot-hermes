@@ -31,9 +31,10 @@ PY="/opt/hermes/.venv/bin/python3"
 if [ ! -x "$PY" ]; then
   PY="python3"
 fi
-"$PY" /opt/exior/scripts/public_proxy.py \
+# setsid so the proxy survives exec of the s6 entrypoint
+setsid "$PY" /opt/exior/scripts/public_proxy.py \
   --listen 0.0.0.0 --port "$PUBLIC_PORT" \
   --upstream-host 127.0.0.1 --upstream-port "$HERMES_DASHBOARD_PORT" \
-  >/opt/data/logs/public-proxy.log 2>&1 &
+  >/opt/data/logs/public-proxy.log 2>&1 </dev/null &
 
 exec /opt/hermes/docker/entrypoint-dispatch.sh gateway run

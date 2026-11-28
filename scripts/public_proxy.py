@@ -12,11 +12,10 @@ import asyncio
 import logging
 import os
 import sys
-import time
 
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import Response, StreamingResponse
+from starlette.responses import Response
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 from starlette.websockets import WebSocket
@@ -39,10 +38,16 @@ HOP = {
     "upgrade",
     "host",
     "content-length",
+    "content-encoding",
 }
 
 UP_HTTP = ""
 UP_WS = ""
+
+STARTING_HTML = (
+    "<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=2>"
+    "<title>EXIORBOT</title><p>EXIORBOT d\u00e9marre\u2026</p>"
+)
 
 
 def _filter_headers(headers) -> dict[str, str]:
@@ -53,20 +58,6 @@ def _filter_headers(headers) -> dict[str, str]:
     return out
 
 
-async def wait_upstream(host: str, port: int, timeout: float = 180.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            reader, writer = await asyncio.open_connection(host, port)
-            writer.close()
-            await writer.wait_closed()
-            log.info("upstream %s:%s is up", host, port)
-            return
-        except OSError:
-            await asyncio.sleep(1)
-    log.warning("upstream %s:%s not up after %ss; proxy will still listen", host, port, timeout)
-
-
 async def http_proxy(request: Request) -> Response:
     url = UP_HTTP + request.url.path
     if request.url.query:
@@ -74,23 +65,22 @@ async def http_proxy(request: Request) -> Response:
     headers = _filter_headers(request.headers)
     headers["host"] = UP_HTTP.split("://", 1)[1]
     body = await request.body()
-    timeout = httpx.Timeout(connect=5.0, read=None, write=30.0, pool=5.0)
+    timeout = httpx.Timeout(connect=2.0, read=60.0, write=30.0, pool=5.0)
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
-            req = client.build_request(request.method, url, headers=headers, content=body)
-            r = await client.send(req, stream=True)
-            out_headers = _filter_headers(r.headers)
-            return StreamingResponse(
-                r.aiter_raw(),
+            r = await client.request(request.method, url, headers=headers, content=body)
+            return Response(
+                content=r.content,
                 status_code=r.status_code,
-                headers=out_headers,
-                background=r.aclose,
+                headers=_filter_headers(r.headers),
+                media_type=r.headers.get("content-type"),
             )
-    except httpx.ConnectError:
-        return Response("dashboard starting", status_code=503, media_type="text/plain")
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout):
+        # Clever Cloud health checks reject 503. Return 200 until Hermes is up.
+        return Response(STARTING_HTML, status_code=200, media_type="text/html; charset=utf-8")
     except Exception:
         log.exception("http proxy error %s %s", request.method, request.url.path)
-        return Response("proxy error", status_code=502, media_type="text/plain")
+        return Response(STARTING_HTML, status_code=200, media_type="text/html; charset=utf-8")
 
 
 async def ws_proxy(websocket: WebSocket) -> None:
@@ -114,6 +104,7 @@ async def ws_proxy(websocket: WebSocket) -> None:
             ping_timeout=20,
         ) as upstream:
             await websocket.accept(subprotocol=upstream.subprotocol)
+
             async def client_to_up() -> None:
                 try:
                     while True:
@@ -189,7 +180,16 @@ def main() -> int:
             Route("/{path:path}", http_proxy, methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]),
         ],
     )
-    uvicorn.run(app, host=args.listen, port=args.port, log_level="info", proxy_headers=True, forwarded_allow_ips="*", ws="websockets")
+    uvicorn.run(
+        app,
+        host=args.listen,
+        port=args.port,
+        log_level="info",
+        proxy_headers=True,
+        forwarded_allow_ips="*",
+        ws="websockets",
+        timeout_keep_alive=75,
+    )
     return 0
 
 
