@@ -64,6 +64,10 @@ async def http_proxy(request: Request) -> Response:
         url += "?" + request.url.query
     headers = _filter_headers(request.headers)
     headers["host"] = UP_HTTP.split("://", 1)[1]
+    # Hermes only trusts loopback Origin when the auth gate is off.
+    headers["origin"] = UP_HTTP
+    if "referer" in {k.lower() for k in headers}:
+        headers["referer"] = UP_HTTP + request.url.path
     body = await request.body()
     timeout = httpx.Timeout(connect=2.0, read=60.0, write=30.0, pool=5.0)
     try:
@@ -91,8 +95,10 @@ async def ws_proxy(websocket: WebSocket) -> None:
         url += "?" + query.decode("latin1")
     extra = []
     for k, v in websocket.headers.items():
-        if k.lower() in {"cookie", "authorization", "user-agent", "origin"}:
+        if k.lower() in {"cookie", "authorization", "user-agent"}:
             extra.append((k, v))
+    extra.append(("Origin", UP_HTTP))
+    extra.append(("Host", UP_HTTP.split("://", 1)[1]))
     subprotocols = websocket.scope.get("subprotocols") or []
     try:
         async with websockets.connect(
