@@ -1,189 +1,226 @@
 #!/usr/bin/env python3
-"""HTTP + WebSocket reverse proxy: public 0.0.0.0:PORT -> loopback Hermes dashboard.
+"""Public no-login front door for EXIORBOT.
 
-Hermes 0.23+ refuses an unauthenticated non-loopback bind. This process is the
-public listener; the dashboard stays on 127.0.0.1 without a public_url so its
-auth gate stays off (test deployment).
+Serves a simple chat page and proxies the Hermes OpenAI-compatible API
+at 127.0.0.1:8642. The API key stays on the server; the browser never
+sees it. Listens immediately so Clever Cloud health checks get HTTP 200.
 """
 from __future__ import annotations
 
 import argparse
-import asyncio
 import logging
 import os
 import sys
-
-from starlette.applications import Starlette
-from starlette.requests import Request
-from starlette.responses import Response
-from starlette.routing import Route
-from starlette.types import Receive, Scope, Send
-from starlette.websockets import WebSocket
+from pathlib import Path
 
 import httpx
 import uvicorn
-import websockets
-from websockets.exceptions import ConnectionClosed
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
 
 log = logging.getLogger("public_proxy")
 
-HOP = {
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailers",
-    "transfer-encoding",
-    "upgrade",
-    "host",
-    "content-length",
-    "content-encoding",
+HERE = Path(__file__).resolve().parent
+CHAT_HTML = HERE / "static" / "chat.html"
+
+API_HOST = "127.0.0.1"
+API_PORT = 8642
+KEY_CACHE = ""
+KEY_MTIME = 0.0
+
+ALLOWED_API = {
+    ("GET", "/health"),
+    ("GET", "/healthz"),
+    ("GET", "/v1/models"),
+    ("GET", "/v1/capabilities"),
+    ("GET", "/v1/skills"),
+    ("POST", "/v1/chat/completions"),
+    ("POST", "/v1/responses"),
 }
 
-UP_HTTP = ""
-UP_WS = ""
-
-STARTING_HTML = (
-    "<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=2>"
-    "<title>EXIORBOT</title><p>EXIORBOT d\u00e9marre\u2026</p>"
-)
+# Paths we always answer ourselves (never leak upstream errors as 503).
+FRONT_PATHS = {"/", "/chat", "/index.html", "/favicon.ico", "/healthz", "/readyz"}
 
 
-def _filter_headers(headers) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for k, v in headers.items():
-        if k.lower() not in HOP:
-            out[k] = v
-    return out
+def _env_file_path() -> Path:
+    return Path(os.environ.get("HERMES_HOME", "/opt/data")) / ".env"
 
 
-async def http_proxy(request: Request) -> Response:
-    url = UP_HTTP + request.url.path
+def _load_key() -> str:
+    """Read API_SERVER_KEY from the process env or HERMES_HOME/.env. Never log it."""
+    global KEY_CACHE, KEY_MTIME
+    env_key = (os.environ.get("API_SERVER_KEY") or "").strip()
+    if env_key:
+        KEY_CACHE = env_key
+        return KEY_CACHE
+    path = _env_file_path()
+    try:
+        st = path.stat()
+    except OSError:
+        return KEY_CACHE
+    if st.st_mtime == KEY_MTIME and KEY_CACHE:
+        return KEY_CACHE
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return KEY_CACHE
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, _, value = line.partition("=")
+        if name.strip() == "API_SERVER_KEY":
+            value = value.strip().strip("'").strip('"')
+            if value:
+                KEY_CACHE = value
+                KEY_MTIME = st.st_mtime
+                return KEY_CACHE
+    KEY_MTIME = st.st_mtime
+    return KEY_CACHE
+
+
+def _api_base() -> str:
+    return f"http://{API_HOST}:{API_PORT}"
+
+
+async def chat_page(request: Request) -> Response:
+    if CHAT_HTML.is_file():
+        return FileResponse(
+            CHAT_HTML,
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+    return Response(
+        "<!doctype html><title>EXIORBOT</title><p>EXIORBOT démarre…</p>",
+        status_code=200,
+        media_type="text/html; charset=utf-8",
+    )
+
+
+async def favicon(request: Request) -> Response:
+    return Response(status_code=204)
+
+
+async def _api_up() -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(1.5)) as client:
+            r = await client.get(_api_base() + "/health")
+            return r.status_code < 500
+    except Exception:
+        return False
+
+
+async def healthz(request: Request) -> Response:
+    api = await _api_up()
+    # Always 200: Clever health checks fail on 503.
+    return JSONResponse({"status": "ok" if api else "starting", "api": api, "name": "EXIORBOT"})
+
+
+async def api_proxy(request: Request) -> Response:
+    path = request.url.path
+    method = request.method.upper()
+    if (method, path) not in ALLOWED_API:
+        return JSONResponse({"error": "not found"}, status_code=404)
+
+    key = _load_key()
+    url = _api_base() + path
     if request.url.query:
         url += "?" + request.url.query
-    headers = _filter_headers(request.headers)
-    headers["host"] = UP_HTTP.split("://", 1)[1]
-    # Hermes only trusts loopback Origin when the auth gate is off.
-    headers["origin"] = UP_HTTP
-    if "referer" in {k.lower() for k in headers}:
-        headers["referer"] = UP_HTTP + request.url.path
+
+    headers = {"Accept": request.headers.get("accept", "application/json")}
+    if request.headers.get("content-type"):
+        headers["Content-Type"] = request.headers["content-type"]
+    sid = (request.headers.get("x-hermes-session-id") or "").strip()
+    if sid and len(sid) < 200 and "\n" not in sid and "\r" not in sid:
+        headers["X-Hermes-Session-Id"] = sid
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+
     body = await request.body()
-    timeout = httpx.Timeout(connect=2.0, read=60.0, write=30.0, pool=5.0)
-    try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
-            r = await client.request(request.method, url, headers=headers, content=body)
-            return Response(
-                content=r.content,
-                status_code=r.status_code,
-                headers=_filter_headers(r.headers),
-                media_type=r.headers.get("content-type"),
-            )
-    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout):
-        # Clever Cloud health checks reject 503. Return 200 until Hermes is up.
-        return Response(STARTING_HTML, status_code=200, media_type="text/html; charset=utf-8")
-    except Exception:
-        log.exception("http proxy error %s %s", request.method, request.url.path)
-        return Response(STARTING_HTML, status_code=200, media_type="text/html; charset=utf-8")
-
-
-async def ws_proxy(websocket: WebSocket) -> None:
-    path = websocket.scope.get("path") or "/"
-    query = websocket.scope.get("query_string") or b""
-    url = UP_WS + path
-    if query:
-        url += "?" + query.decode("latin1")
-    extra = []
-    for k, v in websocket.headers.items():
-        if k.lower() in {"cookie", "authorization", "user-agent"}:
-            extra.append((k, v))
-    extra.append(("Origin", UP_HTTP))
-    extra.append(("Host", UP_HTTP.split("://", 1)[1]))
-    subprotocols = websocket.scope.get("subprotocols") or []
-    try:
-        async with websockets.connect(
-            url,
-            additional_headers=extra,
-            subprotocols=subprotocols or None,
-            max_size=None,
-            ping_interval=20,
-            ping_timeout=20,
-        ) as upstream:
-            await websocket.accept(subprotocol=upstream.subprotocol)
-
-            async def client_to_up() -> None:
-                try:
-                    while True:
-                        msg = await websocket.receive()
-                        if msg["type"] == "websocket.disconnect":
-                            await upstream.close()
-                            return
-                        if "text" in msg and msg["text"] is not None:
-                            await upstream.send(msg["text"])
-                        elif "bytes" in msg and msg["bytes"] is not None:
-                            await upstream.send(msg["bytes"])
-                except Exception:
-                    try:
-                        await upstream.close()
-                    except Exception:
-                        pass
-
-            async def up_to_client() -> None:
-                try:
-                    async for message in upstream:
-                        if isinstance(message, bytes):
-                            await websocket.send_bytes(message)
-                        else:
-                            await websocket.send_text(message)
-                except ConnectionClosed:
-                    pass
-                except Exception:
-                    pass
-                try:
-                    await websocket.close()
-                except Exception:
-                    pass
-
-            await asyncio.wait(
-                [
-                    asyncio.create_task(client_to_up()),
-                    asyncio.create_task(up_to_client()),
-                ],
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-    except Exception:
-        log.exception("ws proxy error %s", path)
+    timeout = httpx.Timeout(connect=2.0, read=300.0, write=30.0, pool=5.0)
+    stream = path.endswith("/chat/completions") or path.endswith("/responses")
+    if stream and body:
         try:
-            await websocket.close(code=1011)
+            import json as _json
+            payload = _json.loads(body)
+            stream = bool(payload.get("stream", True))
         except Exception:
-            pass
+            stream = True
 
+    try:
+        if stream:
+            client = httpx.AsyncClient(timeout=timeout)
+            req = client.build_request(method, url, headers=headers, content=body)
+            r = await client.send(req, stream=True)
 
-class ProxyApp(Starlette):
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "websocket":
-            await ws_proxy(WebSocket(scope, receive, send))
-            return
-        await super().__call__(scope, receive, send)
+            async def gen():
+                try:
+                    async for chunk in r.aiter_bytes():
+                        yield chunk
+                finally:
+                    await r.aclose()
+                    await client.aclose()
+
+            out_headers = {}
+            ct = r.headers.get("content-type") or "text/event-stream"
+            if r.headers.get("x-hermes-session-id"):
+                out_headers["X-Hermes-Session-Id"] = r.headers["x-hermes-session-id"]
+            return StreamingResponse(
+                gen(),
+                status_code=r.status_code,
+                media_type=ct,
+                headers=out_headers,
+            )
+
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            r = await client.request(method, url, headers=headers, content=body)
+            media = r.headers.get("content-type") or "application/json"
+            return Response(content=r.content, status_code=r.status_code, media_type=media)
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        return JSONResponse(
+            {"error": "EXIORBOT démarre encore, réessayez dans quelques secondes."},
+            status_code=200,
+        )
+    except httpx.ReadTimeout:
+        return JSONResponse({"error": "La réponse a pris trop de temps."}, status_code=504)
+    except Exception:
+        log.exception("api proxy error %s %s", method, path)
+        return JSONResponse({"error": "Erreur interne."}, status_code=502)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--listen", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")))
+    parser.add_argument("--api-host", default=os.environ.get("API_SERVER_HOST", "127.0.0.1"))
+    parser.add_argument("--api-port", type=int, default=int(os.environ.get("API_SERVER_PORT", "8642")))
+    # Keep unused dashboard flags so older wrapper command lines still start.
     parser.add_argument("--upstream-host", default="127.0.0.1")
     parser.add_argument("--upstream-port", type=int, default=9119)
     args = parser.parse_args()
 
-    global UP_HTTP, UP_WS
-    UP_HTTP = f"http://{args.upstream_host}:{args.upstream_port}"
-    UP_WS = f"ws://{args.upstream_host}:{args.upstream_port}"
+    global API_HOST, API_PORT
+    API_HOST = args.api_host
+    API_PORT = args.api_port
 
     logging.basicConfig(level=logging.INFO, format="[public_proxy] %(message)s")
-    app = ProxyApp(
+    _load_key()
+    log.info("listening on %s:%s, api %s:%s, chat page %s",
+             args.listen, args.port, API_HOST, API_PORT,
+             "yes" if CHAT_HTML.is_file() else "missing")
+
+    app = Starlette(
         routes=[
-            Route("/", http_proxy, methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]),
-            Route("/{path:path}", http_proxy, methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]),
+            Route("/", chat_page, methods=["GET", "HEAD"]),
+            Route("/chat", chat_page, methods=["GET", "HEAD"]),
+            Route("/index.html", chat_page, methods=["GET", "HEAD"]),
+            Route("/favicon.ico", favicon, methods=["GET", "HEAD"]),
+            Route("/healthz", healthz, methods=["GET", "HEAD"]),
+            Route("/readyz", healthz, methods=["GET", "HEAD"]),
+            Route("/health", api_proxy, methods=["GET", "HEAD"]),
+            Route("/v1/{path:path}", api_proxy, methods=["GET", "POST", "HEAD"]),
         ],
     )
     uvicorn.run(
@@ -193,7 +230,6 @@ def main() -> int:
         log_level="info",
         proxy_headers=True,
         forwarded_allow_ips="*",
-        ws="websockets",
         timeout_keep_alive=75,
     )
     return 0

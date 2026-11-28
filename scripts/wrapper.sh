@@ -1,18 +1,19 @@
 #!/bin/sh
 set -eu
-# Clever Cloud (and similar) expect a public listener on $PORT (8080).
-# Hermes 0.23+ always requires login on a non-loopback bind, and
-# HERMES_DASHBOARD_INSECURE no longer disables that gate. Bind the
-# dashboard on loopback only, with no public URL, so auth stays off,
-# and put an unauthenticated HTTP/WS proxy on $PORT.
-export HERMES_DASHBOARD="${HERMES_DASHBOARD:-1}"
-export HERMES_DASHBOARD_HOST="127.0.0.1"
-export HERMES_DASHBOARD_PORT="${HERMES_DASHBOARD_INTERNAL_PORT:-9119}"
+# Public listener on $PORT (8080). The Hermes dashboard cannot be exposed
+# without a login (0.23+ hardening), and its WebSocket chat does not work
+# reliably through a platform proxy. We serve a no-login chat page that
+# talks to the loopback OpenAI-compatible API instead, and we leave the
+# dashboard off to save RAM on a 1 GiB instance.
+export HERMES_DASHBOARD=0
 export HERMES_TIMEZONE="${HERMES_TIMEZONE:-Europe/Paris}"
 export HERMES_MODEL="${HERMES_MODEL:-nvidia/nemotron-3-ultra-550b-a55b:free}"
 export HERMES_HOME="${HERMES_HOME:-/opt/data}"
 
-# A public URL re-enables the auth gate even on a loopback bind. Unset it.
+export API_SERVER_ENABLED=1
+export API_SERVER_HOST=127.0.0.1
+export API_SERVER_PORT="${API_SERVER_PORT:-8642}"
+
 unset HERMES_DASHBOARD_PUBLIC_URL || true
 unset HERMES_DASHBOARD_BASIC_AUTH_USERNAME || true
 unset HERMES_DASHBOARD_BASIC_AUTH_PASSWORD || true
@@ -34,7 +35,7 @@ fi
 # setsid so the proxy survives exec of the s6 entrypoint
 setsid "$PY" /opt/exior/scripts/public_proxy.py \
   --listen 0.0.0.0 --port "$PUBLIC_PORT" \
-  --upstream-host 127.0.0.1 --upstream-port "$HERMES_DASHBOARD_PORT" \
+  --api-host 127.0.0.1 --api-port "$API_SERVER_PORT" \
   >/opt/data/logs/public-proxy.log 2>&1 </dev/null &
 
 exec /opt/hermes/docker/entrypoint-dispatch.sh gateway run
