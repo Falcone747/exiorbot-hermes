@@ -1,0 +1,26 @@
+model:
+  default: "nvidia/nemotron-3-ultra-550b-a55b:free"
+  provider: "openrouter"
+  base_url: "https://openrouter.ai/api/v1"
+
+webapp:
+  enabled: false
+
+mcp_servers:
+  context7:
+    url: "https://mcp.context7.com/mcp"
+    enabled: true
+  deepwiki:
+    url: "https://mcp.deepwiki.com/mcp"
+    enabled: true
+  microsoft-learn:
+    url: "https://learn.microsoft.com/api/mcp"
+    enabled: true
+
+dashboard:
+  trusted_proxies:
+    - "127.0.0.1/32"
+    - "::1/128"
+    - "10.0.0.0/8"
+    - "172.16.0.0/12"
+    - "192.168.0.0/16"
